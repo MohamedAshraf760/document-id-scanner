@@ -1,0 +1,399 @@
+import argparse
+from pathlib import Path
+from typing import Optional, Tuple
+
+import cv2
+import numpy as np
+
+MIN_AREA_RATIO = 0.05
+MAX_AREA_RATIO = 0.95
+MIN_SOLIDITY = 0.70
+MIN_QUAD_VS_HULL = 0.85
+
+
+def resize_max_dim(image: np.ndarray, max_dim: int) -> Tuple[np.ndarray, float, float]:
+    """Resize image so longest side <= max_dim. Return (resized, sx, sy) to map back to full-res."""
+    h, w = image.shape[:2]
+    largest = max(h, w)
+    if largest <= max_dim:
+        return image.copy(), 1.0, 1.0
+    scale = max_dim / float(largest)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return resized, w / float(new_w), h / float(new_h)
+
+
+def order_points(pts: np.ndarray) -> np.ndarray:
+    """Order 4 corner points as [top-left, top-right, bottom-right, bottom-left]."""
+    pts = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).reshape(-1)  # y - x
+    idxs = [
+        int(np.argmin(s)),     # TL: min(x + y)
+        int(np.argmin(diff)),  # TR: min(y - x)
+        int(np.argmax(s)),     # BR: max(x + y)
+        int(np.argmax(diff)),  # BL: max(y - x)
+    ]
+    if len(set(idxs)) == 4:
+        return pts[idxs]
+
+    # Fallback for heavily rotated / diamond-like quads: sort clockwise around centroid
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    cw = pts[np.argsort(angles)]
+    tl_idx = int(np.argmin(cw.sum(axis=1)))
+    return np.roll(cw, -tl_idx, axis=0)
+
+
+def _approx_to_quad(hull: np.ndarray) -> Optional[np.ndarray]:
+    """Sweep approxPolyDP epsilon on a convex hull to get a clean 4-vertex polygon."""
+    peri = cv2.arcLength(hull, True)
+    if peri <= 0:
+        return None
+    for eps_frac in np.arange(0.015, 0.105, 0.005):
+        approx = cv2.approxPolyDP(hull, float(eps_frac) * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            return approx.reshape(4, 2).astype(np.float32)
+    return None
+
+
+def _is_valid_quad(quad: np.ndarray, img_area: float, hull_area: float) -> bool:
+    """Check area, hull overlap, and non-degenerate edge lengths."""
+    q_area = float(cv2.contourArea(quad))
+    if q_area < MIN_AREA_RATIO * img_area or q_area > MAX_AREA_RATIO * img_area:
+        return False
+    if hull_area > 0 and (q_area / hull_area) < MIN_QUAD_VS_HULL:
+        return False
+
+    ordered = order_points(quad)
+    edges = [
+        float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i]))
+        for i in range(4)
+    ]
+    if min(edges) < 40.0 or (max(edges) / max(min(edges), 1e-6)) > 6.0:
+        return False
+    return True
+
+
+def _find_quad_in_mask(mask: np.ndarray, img_shape: Tuple[int, int]) -> Tuple[Optional[np.ndarray], str]:
+    """Return largest valid document quad in a binary mask (convex hull bridges torn edges)."""
+    h, w = img_shape
+    img_area = float(h * w)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:10]
+
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        area_ratio = area / img_area
+        if area_ratio < MIN_AREA_RATIO or area_ratio > MAX_AREA_RATIO:
+            continue
+
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        touches = int(x <= 2) + int(y <= 2) + int(x + bw >= w - 2) + int(y + bh >= h - 2)
+        if touches >= 4 and area_ratio > 0.85:
+            continue
+
+        hull = cv2.convexHull(cnt)
+        hull_area = float(cv2.contourArea(hull))
+        if hull_area <= 0 or (area / hull_area) < MIN_SOLIDITY:
+            continue
+
+        quad = _approx_to_quad(hull)
+        if quad is not None and _is_valid_quad(quad, img_area, hull_area):
+            return order_points(quad), "approx"
+
+        rect_box = cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
+        if _is_valid_quad(rect_box, img_area, hull_area):
+            return order_points(rect_box), "minrect"
+
+    return None, ""
+
+
+def detect_document_quad(image_bgr: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    """Detect document corners using Otsu thresholding first, then Canny edge fallbacks."""
+    h, w = image_bgr.shape[:2]
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    blur5 = cv2.GaussianBlur(gray, (5, 5), 0)
+    blur7 = cv2.GaussianBlur(gray, (7, 7), 0)
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    k7 = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    k11 = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+
+    # 1) Otsu binary (light document/card on dark background)
+    _, otsu = cv2.threshold(blur7, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    otsu_clean = cv2.morphologyEx(otsu, cv2.MORPH_OPEN, k5, iterations=1)
+    otsu_clean = cv2.morphologyEx(otsu_clean, cv2.MORPH_CLOSE, k11, iterations=2)
+
+    # 2) Inverted Otsu (dark document on light table)
+    otsu_inv = cv2.morphologyEx(cv2.bitwise_not(otsu), cv2.MORPH_OPEN, k5, iterations=1)
+    otsu_inv = cv2.morphologyEx(otsu_inv, cv2.MORPH_CLOSE, k11, iterations=2)
+
+    # 3) Canny edge fallbacks for low-contrast backgrounds
+    canny_std = cv2.Canny(blur5, 50, 150)
+    canny_std = cv2.dilate(canny_std, k3, iterations=1)
+    canny_std = cv2.morphologyEx(canny_std, cv2.MORPH_CLOSE, k5, iterations=2)
+
+    canny_soft = cv2.Canny(blur7, 30, 100)
+    canny_soft = cv2.dilate(canny_soft, k3, iterations=1)
+    canny_soft = cv2.morphologyEx(canny_soft, cv2.MORPH_CLOSE, k7, iterations=3)
+
+    candidates = [
+        ("otsu", otsu_clean),
+        ("otsu_inv", otsu_inv),
+        ("canny_std", canny_std),
+        ("canny_soft", canny_soft),
+    ]
+
+    for method_name, mask in candidates:
+        quad, fit_kind = _find_quad_in_mask(mask, (h, w))
+        if quad is not None:
+            return quad, f"{method_name}+{fit_kind}"
+
+    return None, None
+
+
+def four_point_transform(image: np.ndarray, pts: np.ndarray) -> Tuple[np.ndarray, dict]:
+    """Perspective-warp quadrilateral region to a flat top-down rectangle."""
+    rect = order_points(pts)
+    tl, tr, br, bl = rect
+
+    top_len = float(np.linalg.norm(tr - tl))
+    right_len = float(np.linalg.norm(br - tr))
+    bottom_len = float(np.linalg.norm(br - bl))
+    left_len = float(np.linalg.norm(bl - tl))
+
+    out_w = max(1, int(round(max(top_len, bottom_len))))
+    out_h = max(1, int(round(max(left_len, right_len))))
+
+    dst = np.array(
+        [[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]],
+        dtype=np.float32,
+    )
+    M = cv2.getPerspectiveTransform(rect.astype(np.float32), dst)
+    warped = cv2.warpPerspective(image, M, (out_w, out_h), flags=cv2.INTER_LINEAR)
+
+    top_angle_deg = float(np.degrees(np.arctan2(tr[1] - tl[1], tr[0] - tl[0])))
+    v_foreshort_pct = abs(left_len - right_len) / max(left_len, right_len, 1e-6) * 100.0
+    h_foreshort_pct = abs(top_len - bottom_len) / max(top_len, bottom_len, 1e-6) * 100.0
+    aspect = max(out_w, out_h) / max(min(out_w, out_h), 1)
+
+    stats = {
+        "out_w": out_w,
+        "out_h": out_h,
+        "aspect": aspect,
+        "top_angle_deg": top_angle_deg,
+        "v_foreshort_pct": v_foreshort_pct,
+        "h_foreshort_pct": h_foreshort_pct,
+    }
+    return warped, stats
+
+
+def enhance_scans(
+    warped_bgr: np.ndarray,
+    adaptive_block: Optional[int] = None,
+    adaptive_c: int = 11,
+) -> Tuple[np.ndarray, np.ndarray, float, int]:
+    """Produce global Otsu and adaptive Gaussian B&W scans from the rectified image."""
+    gray = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    otsu_thresh, scan_otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    if adaptive_block is not None:
+        block = int(adaptive_block)
+        if block % 2 == 0:
+            block += 1
+        block = max(11, block)
+    else:
+        min_dim = min(gray.shape[:2])
+        block = int(round(min_dim * 0.03))
+        if block % 2 == 0:
+            block += 1
+        block = max(15, min(51, block))
+
+    scan_adaptive = cv2.adaptiveThreshold(
+        blur,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        block,
+        adaptive_c,
+    )
+    return scan_otsu, scan_adaptive, float(otsu_thresh), block
+
+
+def draw_quad_overlay(image_bgr: np.ndarray, quad: np.ndarray) -> np.ndarray:
+    """Draw detected quadrilateral outline and labeled TL/TR/BR/BL corners on a copy."""
+    canvas = image_bgr.copy()
+    h, w = canvas.shape[:2]
+    thick = max(3, int(round(max(h, w) / 240.0)))
+    radius = max(7, thick * 2)
+    font_scale = max(0.6, max(h, w) / 1400.0)
+
+    pts_i = np.round(quad).astype(np.int32)
+    cv2.polylines(canvas, [pts_i], isClosed=True, color=(0, 220, 60), thickness=thick)
+
+    labels = ["TL", "TR", "BR", "BL"]
+    for idx, (px, py) in enumerate(pts_i):
+        cv2.circle(canvas, (int(px), int(py)), radius, (0, 0, 255), -1)
+        tx = int(np.clip(px + radius + 4, 8, w - 45))
+        ty = int(np.clip(py + 6, 24, h - 10))
+        cv2.putText(
+            canvas, labels[idx], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 0), thick + 2, cv2.LINE_AA
+        )
+        cv2.putText(
+            canvas, labels[idx], (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 255, 255), max(1, thick // 2), cv2.LINE_AA
+        )
+    return canvas
+
+
+def _make_tile(img: np.ndarray, title: str, tile_w: int, tile_h: int) -> np.ndarray:
+    """Letterbox img into a uniform canvas with a labeled top bar (no aspect distortion)."""
+    bar_h = 38
+    canvas = np.full((tile_h + bar_h, tile_w, 3), 28, dtype=np.uint8)
+    cv2.rectangle(canvas, (0, 0), (tile_w, bar_h), (42, 42, 42), -1)
+    cv2.putText(
+        canvas, title, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA
+    )
+
+    bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img
+    ih, iw = bgr.shape[:2]
+    scale = min(tile_w / float(iw), tile_h / float(ih))
+    nw = max(1, int(round(iw * scale)))
+    nh = max(1, int(round(ih * scale)))
+    resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+
+    x0 = (tile_w - nw) // 2
+    y0 = bar_h + (tile_h - nh) // 2
+    canvas[y0:y0 + nh, x0:x0 + nw] = resized
+    return canvas
+
+
+def save_comparison_grid(
+    overlay_bgr: np.ndarray,
+    warped_bgr: np.ndarray,
+    scan_otsu: np.ndarray,
+    scan_adaptive: np.ndarray,
+    out_path: Path,
+    otsu_t: float,
+    block_size: int,
+    adaptive_c: int,
+) -> None:
+    """Save a labeled 2x2 grid comparing all pipeline stages."""
+    wh, ww = warped_bgr.shape[:2]
+    tile_h = 480
+    tile_w = int(np.clip(round(tile_h * (ww / max(wh, 1))), 460, 780))
+
+    t1 = _make_tile(overlay_bgr, "1. Detected 4 Corners", tile_w, tile_h)
+    t2 = _make_tile(warped_bgr, f"2. Perspective Warped ({ww}x{wh})", tile_w, tile_h)
+    t3 = _make_tile(scan_otsu, f"3. Global Otsu (T={otsu_t:.0f})", tile_w, tile_h)
+    t4 = _make_tile(
+        scan_adaptive, f"4. Adaptive Gaussian (blk={block_size}, C={adaptive_c})", tile_w, tile_h
+    )
+
+    grid = np.vstack([np.hstack([t1, t2]), np.hstack([t3, t4])])
+    cv2.imwrite(str(out_path), grid)
+
+
+def strip_white_pcts(bin_img: np.ndarray) -> Tuple[float, float, float]:
+    """Measure % white pixels in top, middle, and bottom horizontal strips."""
+    h = bin_img.shape[0]
+    cuts = [bin_img[: h // 3], bin_img[h // 3 : (2 * h) // 3], bin_img[(2 * h) // 3 :]]
+    return tuple(float(np.mean(s > 0) * 100.0) for s in cuts)  # type: ignore[return-value]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Detect, perspective-warp, and binarize a document or ID card photo."
+    )
+    parser.add_argument("--image", required=True, help="Path to input document/card photo.")
+    parser.add_argument("--out-dir", default="outputs", help="Folder for saved outputs.")
+    parser.add_argument(
+        "--detect-max-dim",
+        type=int,
+        default=1000,
+        help="Max dimension used during corner detection (warp always runs at full resolution).",
+    )
+    parser.add_argument(
+        "--adaptive-block",
+        type=int,
+        default=None,
+        help="Odd block size for adaptive Gaussian thresholding (default: auto-scaled).",
+    )
+    parser.add_argument(
+        "--adaptive-c",
+        type=int,
+        default=11,
+        help="Constant subtracted in adaptive Gaussian thresholding.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    img_path = Path(args.image)
+    raw = cv2.imread(str(img_path))
+    if raw is None:
+        raise FileNotFoundError(f"Could not read image: {img_path}")
+
+    small, sx, sy = resize_max_dim(raw, args.detect_max_dim)
+    quad_small, method = detect_document_quad(small)
+    if quad_small is None:
+        raise RuntimeError(
+            "Document contour not found. Place the page or card on a plain, high-contrast "
+            "surface with all 4 corners inside the frame."
+        )
+
+    quad_full = quad_small.copy()
+    quad_full[:, 0] *= sx
+    quad_full[:, 1] *= sy
+
+    overlay = draw_quad_overlay(raw, quad_full)
+    warped, stats = four_point_transform(raw, quad_full)
+    scan_otsu, scan_adaptive, otsu_t, block_size = enhance_scans(
+        warped, adaptive_block=args.adaptive_block, adaptive_c=args.adaptive_c
+    )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = img_path.stem
+    panel_path = out_dir / f"{stem}_panel.jpg"
+
+    cv2.imwrite(str(out_dir / f"{stem}_warped.jpg"), warped)
+    cv2.imwrite(str(out_dir / f"{stem}_otsu.jpg"), scan_otsu)
+    cv2.imwrite(str(out_dir / f"{stem}_adaptive.jpg"), scan_adaptive)
+    save_comparison_grid(
+        overlay, warped, scan_otsu, scan_adaptive, panel_path, otsu_t, block_size, args.adaptive_c
+    )
+
+    otsu_white = float(np.mean(scan_otsu > 0) * 100.0)
+    adap_white = float(np.mean(scan_adaptive > 0) * 100.0)
+    ow = strip_white_pcts(scan_otsu)
+    aw = strip_white_pcts(scan_adaptive)
+    area_pct = float(cv2.contourArea(quad_full)) / float(raw.shape[0] * raw.shape[1]) * 100.0
+
+    print(f"\n=== {img_path.name} ===")
+    print(f"Input: {raw.shape[1]}x{raw.shape[0]} px | Method: {method} | Quad area: {area_pct:.1f}%")
+    print(
+        f"Warped: {stats['out_w']}x{stats['out_h']} px | Aspect: {stats['aspect']:.3f} "
+        f"| Top-edge tilt: {stats['top_angle_deg']:+.2f} deg"
+    )
+    print(
+        f"Foreshortening corrected: L/R {stats['v_foreshort_pct']:.1f}% | T/B {stats['h_foreshort_pct']:.1f}%"
+    )
+    print(
+        f"Global Otsu (T={otsu_t:.0f}): {otsu_white:.1f}% white "
+        f"| Top/Mid/Bot: {ow[0]:.1f}% / {ow[1]:.1f}% / {ow[2]:.1f}%"
+    )
+    print(
+        f"Adaptive Gaussian (blk={block_size}, C={args.adaptive_c}): {adap_white:.1f}% white "
+        f"| Top/Mid/Bot: {aw[0]:.1f}% / {aw[1]:.1f}% / {aw[2]:.1f}%"
+    )
+    print(f"Saved: {panel_path}")
+
+
+if __name__ == "__main__":
+    main()
